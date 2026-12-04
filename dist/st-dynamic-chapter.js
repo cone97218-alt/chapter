@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.9';
+  const VERSION = '2.2.10';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -507,12 +507,22 @@
   function cleanCssContent(rawContent) {
     if (!rawContent || rawContent === 'none' || rawContent === 'normal') return '';
     let s = rawContent.trim();
-    if (/^(url|counter|counters|linear-gradient)\(/i.test(s)) return '';
+    if (/^(url|linear-gradient|radial-gradient)\(/i.test(s)) return '';
+    if (/(?:counter|counters|attr)\(/i.test(s)) {
+      return '动态楼层号';
+    }
     if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
       s = s.slice(1, -1);
     }
     s = s.replace(/\\a|\\n/gi, ' ').trim();
     return s;
+  }
+
+  function normalizeSelectorKey(sel) {
+    return String(sel || '')
+      .trim()
+      .replace(/^[>+~]\s*/, '')
+      .replace(/\s+/g, ' ');
   }
 
   function buildRelativeSelector(mesEl, targetEl) {
@@ -570,16 +580,24 @@
     while ((m = blockRegex.exec(cleanedCss)) !== null) {
       const selectorGroup = m[1];
       const body = m[2];
-      const contentMatch = body.match(/content\s*:\s*(['"])([^'"\\]*(?:\\.[^'"\\]*)*)\1/i);
-      if (!contentMatch) continue;
-      const previewText = cleanCssContent(contentMatch[1] + contentMatch[2] + contentMatch[1]);
+      const contentPropMatch = body.match(/content\s*:\s*([^;!}]+)/i);
+      if (!contentPropMatch) continue;
+      const rawContentVal = contentPropMatch[1].trim();
+      let previewText = '';
+      if (/(?:counter|counters|attr)\(/i.test(rawContentVal)) {
+        previewText = '动态楼层号';
+      } else {
+        const quoted = rawContentVal.match(/(['"])([^'"\\]*(?:\\.[^'"\\]*)*)\1/);
+        if (!quoted) continue;
+        previewText = cleanCssContent(quoted[1] + quoted[2] + quoted[1]);
+      }
       if (!previewText) continue;
 
       const selectors = selectorGroup.split(',');
       for (const rawSel of selectors) {
         const s = rawSel.trim();
         if (!/::?(?:before|after)$/i.test(s)) continue;
-        if (!/\.mes\b|\.mes_block\b|\.mes_text\b|\.ch_name\b|\.name_text\b|\.mes_header\b/.test(s)) {
+        if (!/\.mes\b|\.mes_block\b|\.mes_text\b|\.ch_name\b|\.name_text\b|\.mes_header\b|\.mesIDDisplay\b/.test(s)) {
           continue;
         }
         const pseudoMatch = s.match(/(::?(?:before|after))$/i);
@@ -591,16 +609,19 @@
         const mesIdx = withoutPseudo.search(/\.mes\b/);
         if (mesIdx >= 0) {
           let afterMes = withoutPseudo.slice(mesIdx + 4);
-          // 剥离挂在 .mes 上的状态伪类/属性，只保留其后代路径
-          afterMes = afterMes.replace(/^(?::not\([^)]*\)|\[[^\]]*\]|\.[a-zA-Z0-9_-]+|:first-child|:last-child)+/, '').trim();
+          afterMes = afterMes
+            .replace(/^(?::not\([^)]*\)|\[[^\]]*\]|\.[a-zA-Z0-9_-]+|:first-child|:last-child)+/, '')
+            .replace(/^[>+~]\s*/, '')
+            .trim();
           normalizedBase = afterMes ? afterMes : '.mes';
         } else {
-          // 直接以 .mes_block / .mes_text 等开头的选择器，保留整段
-          const anchorIdx = withoutPseudo.search(/\.(?:mes_block|mes_text|ch_name|name_text|mes_header)\b/);
+          const anchorIdx = withoutPseudo.search(
+            /\.(?:mes_block|mes_text|ch_name|name_text|mes_header|mesIDDisplay)\b/
+          );
           normalizedBase = anchorIdx >= 0 ? withoutPseudo.slice(anchorIdx).trim() : '.mes';
         }
 
-        const fullSel = `${normalizedBase}${pseudo}`;
+        const fullSel = normalizeSelectorKey(`${normalizedBase}${pseudo}`);
         if (seen.has(fullSel)) continue;
         seen.add(fullSel);
 
@@ -617,7 +638,7 @@
         }
 
         let hint = '主题源码装饰位';
-        if (/第.*章|chapter|ep\.|vol\.|序章|间章|幕/i.test(previewText)) {
+        if (previewText === '动态楼层号' || /第.*章|chapter|ep\.|vol\.|序章|间章|幕/i.test(previewText)) {
           hint = '推荐章节号';
         } else if (previewText.length >= 2 && previewText.length <= 30) {
           hint = '推荐大标题';
@@ -641,6 +662,27 @@
     const sampleMes = getLatestAiMessage(doc);
     const results = [];
     const seen = new Set();
+    const seenNodePseudo = new Set();
+
+    const registerSlot = (item) => {
+      const key = normalizeSelectorKey(item.selector);
+      if (!key || seen.has(key)) return;
+      if (item.targetEl) {
+        const pseudoMatch = key.match(/(::before|::after)$/);
+        const npKey = `${pseudoMatch ? pseudoMatch[1] : 'dom'}`;
+        // 避免同一元素+同一伪元素以不同选择器形式重复出现
+        const existingForEl = seenNodePseudo.has(item.targetEl)
+          ? null
+          : null;
+        void existingForEl;
+        const elTag = item.targetEl;
+        if (results.some((r) => r.targetEl === elTag && (r.selector.endsWith(npKey) || (!pseudoMatch && r.kind === 'dom')))) {
+          return;
+        }
+      }
+      seen.add(key);
+      results.push({ ...item, selector: key });
+    };
 
     // 1. 优先通过主题伴侣获取当前美化的 custom_css 进行静态解析
     const tm = getThemeManager(win);
@@ -651,10 +693,7 @@
         if (detail && detail.custom_css) {
           const cssSlots = parseSlotsFromThemeCss(detail.custom_css, sampleMes);
           for (const item of cssSlots) {
-            if (!seen.has(item.selector)) {
-              seen.add(item.selector);
-              results.push(item);
-            }
+            registerSlot(item);
           }
         }
       } catch (_) {}
@@ -665,7 +704,7 @@
     // 2. 结合实时 DOM 计算样式补全扫描
     const probeElements = [sampleMes];
     const commonNodes = sampleMes.querySelectorAll(
-      '.mes_block, .mes_text, .mes_header, .ch_name, .name_text, .mesAvatarWrapper, .timestamp, .mes_block > div, .mes_block > header, .mes_block > span, .mes_text > div:first-child, .mes_text > p:first-child'
+      '.mes_block, .mes_text, .mes_header, .ch_name, .name_text, .mesIDDisplay, .mesAvatarWrapper, .timestamp, .mes_block > div, .mes_block > header, .mes_block > span, .mes_text > div:first-child, .mes_text > p:first-child'
     );
     commonNodes.forEach((el) => {
       if (
@@ -687,17 +726,15 @@
           if (!cs) continue;
           const text = cleanCssContent(cs.content);
           if (!text) continue;
-          const fullSel = `${baseSel}${pseudo}`;
-          if (seen.has(fullSel)) continue;
-          seen.add(fullSel);
+          const fullSel = normalizeSelectorKey(`${baseSel}${pseudo}`);
 
           let hint = '美化装饰字';
-          if (/第.*章|chapter|ep\.|vol\.|序章|间章|幕/i.test(text)) {
+          if (text === '动态楼层号' || /第.*章|chapter|ep\.|vol\.|序章|间章|幕/i.test(text)) {
             hint = '推荐章节号';
           } else if (text.length >= 2 && text.length <= 30) {
             hint = '推荐大标题';
           }
-          results.push({
+          registerSlot({
             selector: fullSel,
             friendlyName: describeSelectorInPlainChinese(fullSel),
             preview: text.slice(0, 28),
@@ -723,14 +760,13 @@
       }
       const txt = (el.getAttribute(REPLACED_ORIG_ATTR) || el.textContent || '').trim();
       if (!txt || txt.length > 40) return;
-      const sel = buildRelativeSelector(sampleMes, el);
-      if (seen.has(sel) || sel === '.mes' || sel === '.mes_block' || sel === '.mes_text') return;
-      seen.add(sel);
+      const sel = normalizeSelectorKey(buildRelativeSelector(sampleMes, el));
+      if (sel === '.mes' || sel === '.mes_block' || sel === '.mes_text') return;
       let hint = '页面文本块';
       if (sel === '.name_text') hint = '可替换为大标题或章节号';
       else if (sel === '.mesIDDisplay') hint = '推荐替换为章节号';
       else if (sel === '.timestamp') hint = '可替换为章节号';
-      results.push({
+      registerSlot({
         selector: sel,
         friendlyName: describeSelectorInPlainChinese(sel),
         preview: txt.slice(0, 28),
