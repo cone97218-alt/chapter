@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.4';
+  const VERSION = '2.2.5';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -78,6 +78,7 @@
 
   function createDefaultProfile() {
     return {
+      enabled: true,
       displayMode: 'replace', // replace | fallback | both
       floorTarget: '.mes::before',
       userFloorTarget: '.mes::before',
@@ -382,6 +383,12 @@
   function ensureStyle(doc, profile) {
     const targetHead = doc.head || doc.documentElement;
     if (!targetHead) return;
+
+    if (profile.enabled === false) {
+      const existing = doc.getElementById(STYLE_ID);
+      if (existing) existing.remove();
+      return;
+    }
 
     const rules = [];
     const nonSys = ':not(.smallSysMes):not([is_system="true"])';
@@ -1263,6 +1270,25 @@
     ensureStyle(doc, profile);
     ensureNativeEntryPoints(doc);
 
+    // 若当前美化关闭了启用，彻底无损还原所有章节号、标题、DOM 替换与正文隐藏片段
+    if (profile.enabled === false) {
+      restoreAllDomReplacements(doc);
+      chatEl.querySelectorAll('.mes').forEach((mes) => {
+        if (mes.hasAttribute(FLOOR_ATTR)) mes.removeAttribute(FLOOR_ATTR);
+        if (mes.hasAttribute(TITLE_ATTR)) mes.removeAttribute(TITLE_ATTR);
+        if (mes.hasAttribute('data-st-dc-sig')) mes.removeAttribute('data-st-dc-sig');
+        mes.style.removeProperty('--cur-chapter-title');
+        mes.style.removeProperty('--cur-ai-floor');
+        const mb = mes.querySelector('.mes_block');
+        if (mb && mb.hasAttribute(TITLE_ATTR)) mb.removeAttribute(TITLE_ATTR);
+        const mt = mes.querySelector('.mes_text');
+        if (mt) restoreHiddenTitleInText(mt);
+        const fh = mes.querySelector(`.${FALLBACK_HEADER_CLASS}`);
+        if (fh) fh.remove();
+      });
+      return true;
+    }
+
     const fullChat = getFullChatArray(win);
     let absoluteChapterMap = null;
     if (Array.isArray(fullChat) && fullChat.length > 0) {
@@ -1954,7 +1980,17 @@
           </div>
           <div class="st-dc-theme-bar">
             ${themeBarHtml}
-            <label class="st-dc-switch" title="按主题独立记忆">
+          </div>
+          <div class="st-dc-toggle-row" style="margin-top:0;margin-bottom:10px;">
+            <span class="st-dc-toggle-label">当前美化启用</span>
+            <label class="st-dc-switch">
+              <input type="checkbox" id="st-dc-profile-enabled" ${profile.enabled !== false ? 'checked' : ''} />
+              <span class="st-dc-slider"></span>
+            </label>
+          </div>
+          <div class="st-dc-toggle-row" style="margin-top:0;margin-bottom:12px;">
+            <span class="st-dc-toggle-label">按主题独立保存</span>
+            <label class="st-dc-switch">
               <input type="checkbox" id="st-dc-per-theme" ${currentStore.perThemeProfile ? 'checked' : ''} />
               <span class="st-dc-slider"></span>
             </label>
@@ -2228,6 +2264,7 @@
       currentStore.perThemeProfile = $('st-dc-per-theme').checked;
       restoreAllDomReplacements(doc);
       updateActiveProfile(win, currentStore, themeName, {
+        enabled: $('st-dc-profile-enabled').checked,
         displayMode: selectedDisplayMode,
         fallbackStyle: $('st-dc-fallback-style').value,
         floorTarget: $('st-dc-floor-target').value.trim(),
