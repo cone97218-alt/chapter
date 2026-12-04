@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.7';
+  const VERSION = '2.2.8';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -391,7 +391,8 @@
     }
 
     const rules = [];
-    const nonSys = ':not(.smallSysMes):not([is_system="true"])';
+    // 只排除真正的小系统提示 .smallSysMes，允许用户点击“隐藏楼层”(is_system="true") 正常显示章节号与标题
+    const nonSys = ':not(.smallSysMes)';
     const aiFilter = `${nonSys}:not([is_user="true"])`;
     const userFilter = `${nonSys}[is_user="true"]`;
 
@@ -550,7 +551,7 @@
     const chatEl = doc.querySelector('#chat');
     if (!chatEl) return null;
     const aiMessages = Array.from(
-      chatEl.querySelectorAll('.mes:not(.smallSysMes):not([is_system="true"]):not([is_user="true"])')
+      chatEl.querySelectorAll('.mes:not(.smallSysMes):not([is_user="true"])')
     );
     return aiMessages[aiMessages.length - 1] || null;
   }
@@ -871,16 +872,19 @@
         });
       };
 
-      // 1. 被点元素本身如果是安全叶子文本节点（如角色名、时间戳）
+      // 1. 被点元素本身如果是安全叶子文本节点（含角色名、时间戳，以及 .mes_text 内带类名的正则短标题块）
       if (clickedEl && mes.contains(clickedEl)) {
         const directSel = buildRelativeSelector(mes, clickedEl);
         const txt = (clickedEl.getAttribute(REPLACED_ORIG_ATTR) || clickedEl.textContent || '').trim();
+        const inMesText = Boolean(clickedEl.closest('.mes_text'));
+        const hasOwnClass =
+          clickedEl.classList &&
+          Array.from(clickedEl.classList).some((c) => c && !c.startsWith('st-dc-'));
         const isSafeLeaf =
           !PROTECTED_CONTAINER_SELECTORS.has(directSel) &&
           clickedEl.children.length === 0 &&
           txt.length > 0 &&
-          txt.length <= 40 &&
-          !clickedEl.closest('.mes_text');
+          (inMesText ? hasOwnClass && txt.length <= 30 : txt.length <= 40);
         if (isSafeLeaf) {
           addItem(directSel, txt, clickedEl);
         }
@@ -937,7 +941,7 @@
 
       const candidates = collectCandidatesAtTarget(mes, clickedEl);
       if (candidates.length === 0) {
-        statusEl.innerHTML = `该处无可用文字，请换个位置点`;
+        statusEl.innerHTML = `该位置无文本或为图片，请点其他文字`;
         choicesEl.style.display = 'none';
         return;
       }
@@ -1003,7 +1007,8 @@
   }
 
   function isSystemMessage(el) {
-    return el.classList.contains('smallSysMes') || el.getAttribute('is_system') === 'true';
+    // 仅跳过系统小提示；用户手动隐藏的楼层 (is_system="true") 照常参与章节号与大标题渲染
+    return el.classList.contains('smallSysMes');
   }
 
   function isUserMessage(el) {
