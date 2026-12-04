@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.8';
+  const VERSION = '2.2.9';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -351,6 +351,7 @@
       '.mes_header': '消息顶栏',
       '.ch_name': '角色名栏',
       '.name_text': '角色名称',
+      '.mesIDDisplay': '楼层号',
       '.mesAvatarWrapper': '头像区域',
       '.timestamp': '时间戳',
     };
@@ -522,6 +523,7 @@
       'mes_header',
       'ch_name',
       'name_text',
+      'mesIDDisplay',
       'mesAvatarWrapper',
       'timestamp',
     ];
@@ -709,7 +711,7 @@
     }
 
     const domTitleCandidates = sampleMes.querySelectorAll(
-      '.name_text, .timestamp, [class*="chapter"], [class*="title"], [class*="header"], [class*="banner"], [class*="badge"]'
+      '.name_text, .mesIDDisplay, .timestamp, [class*="chapter"], [class*="title"], [class*="header"], [class*="banner"], [class*="badge"]'
     );
     domTitleCandidates.forEach((el) => {
       if (
@@ -726,6 +728,7 @@
       seen.add(sel);
       let hint = '页面文本块';
       if (sel === '.name_text') hint = '可替换为大标题或章节号';
+      else if (sel === '.mesIDDisplay') hint = '推荐替换为章节号';
       else if (sel === '.timestamp') hint = '可替换为章节号';
       results.push({
         selector: sel,
