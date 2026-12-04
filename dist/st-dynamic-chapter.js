@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.2';
+  const VERSION = '2.2.3';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -707,7 +707,7 @@
     }
 
     const domTitleCandidates = sampleMes.querySelectorAll(
-      '[class*="chapter"], [class*="title"], [class*="header"], [class*="banner"], [class*="badge"]'
+      '.name_text, .timestamp, [class*="chapter"], [class*="title"], [class*="header"], [class*="banner"], [class*="badge"]'
     );
     domTitleCandidates.forEach((el) => {
       if (
@@ -722,12 +722,15 @@
       const sel = buildRelativeSelector(sampleMes, el);
       if (seen.has(sel) || sel === '.mes' || sel === '.mes_block' || sel === '.mes_text') return;
       seen.add(sel);
+      let hint = '页面文本块';
+      if (sel === '.name_text') hint = '可替换为大标题或章节号';
+      else if (sel === '.timestamp') hint = '可替换为章节号';
       results.push({
         selector: sel,
         friendlyName: describeSelectorInPlainChinese(sel),
         preview: txt.slice(0, 28),
         kind: 'dom',
-        hint: '页面标题块',
+        hint,
         source: 'dom',
         targetEl: el,
       });
@@ -807,27 +810,49 @@
 
       const clickedEl = e.target;
       const getStyle = (win && win.getComputedStyle) || window.getComputedStyle;
-      const foundCandidates = [];
+      let chosenSelector = '';
 
-      let cursor = clickedEl;
-      while (cursor && mes.contains(cursor)) {
-        const baseSel = buildRelativeSelector(mes, cursor);
-        for (const pseudo of ['::before', '::after']) {
-          try {
-            const txt = cleanCssContent(getStyle(cursor, pseudo).content);
-            if (txt) {
-              foundCandidates.push({ selector: `${baseSel}${pseudo}`, preview: txt });
-            }
-          } catch (_) {}
-        }
-        if (cursor === mes) break;
-        cursor = cursor.parentElement;
+      // 1. 若直接点中角色名、时间戳或叶子短文本节点（且自身无文字伪元素），优先精准绑定它本身
+      const directSel = buildRelativeSelector(mes, clickedEl);
+      const isDirectTextTarget =
+        directSel === '.name_text' ||
+        directSel === '.timestamp' ||
+        (clickedEl.children.length === 0 &&
+          (clickedEl.textContent || '').trim().length > 0 &&
+          (clickedEl.textContent || '').trim().length <= 40 &&
+          !clickedEl.closest('.mes_text'));
+
+      const selfPseudos = [];
+      for (const pseudo of ['::before', '::after']) {
+        try {
+          const txt = cleanCssContent(getStyle(clickedEl, pseudo).content);
+          if (txt) selfPseudos.push(`${directSel}${pseudo}`);
+        } catch (_) {}
       }
 
-      const chosenSelector =
-        foundCandidates.length > 0
-          ? foundCandidates[0].selector
-          : buildRelativeSelector(mes, clickedEl);
+      if (selfPseudos.length > 0) {
+        chosenSelector = selfPseudos[0];
+      } else if (isDirectTextTarget) {
+        chosenSelector = directSel;
+      } else {
+        // 2. 否则向上查找最近的带文字伪元素容器
+        let cursor = clickedEl.parentElement;
+        while (cursor && mes.contains(cursor)) {
+          const baseSel = buildRelativeSelector(mes, cursor);
+          for (const pseudo of ['::before', '::after']) {
+            try {
+              const txt = cleanCssContent(getStyle(cursor, pseudo).content);
+              if (txt) {
+                chosenSelector = `${baseSel}${pseudo}`;
+                break;
+              }
+            } catch (_) {}
+          }
+          if (chosenSelector || cursor === mes) break;
+          cursor = cursor.parentElement;
+        }
+        if (!chosenSelector) chosenSelector = directSel;
+      }
 
       cleanup(true);
       if (chosenSelector && typeof onPicked === 'function') {
