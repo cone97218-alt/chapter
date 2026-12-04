@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.1';
+  const VERSION = '2.2.2';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -363,15 +363,20 @@
 
   function buildScopedPseudoSelector(mesFilter, parsed, attrName) {
     if (!parsed || !parsed.isPseudo) return '';
-    const base = parsed.base;
-    if (base === '.mes' || base === '&') {
-      return `body #chat .mes${mesFilter}[${attrName}]${parsed.pseudo}`;
+    const base = parsed.base.trim();
+    // 重复属性选择器大幅提升 CSS 特异度，无条件压制原美化的 !important 规则
+    const mesHead = `html body #chat .mes${mesFilter}[${attrName}][${attrName}][${attrName}]`;
+    if (base === '.mes' || base === '&' || base === '') {
+      return `${mesHead}${parsed.pseudo}`;
     }
     if (/^\.mes(?:\s|>|\+|~|\[|\.)/.test(base)) {
       const rest = base.slice(4);
-      return `body #chat .mes${mesFilter}[${attrName}]${rest}${parsed.pseudo}`;
+      return `${mesHead}${rest}${parsed.pseudo}`;
     }
-    return `body #chat .mes${mesFilter}[${attrName}] ${base}${parsed.pseudo}`;
+    if (/^[>+~]/.test(base)) {
+      return `${mesHead} ${base}${parsed.pseudo}`;
+    }
+    return `${mesHead} ${base}${parsed.pseudo}`;
   }
 
   function ensureStyle(doc, profile) {
@@ -481,8 +486,14 @@
       styleEl.id = STYLE_ID;
       styleEl.textContent = cssText;
       targetHead.appendChild(styleEl);
-    } else if (styleEl.textContent !== cssText) {
-      styleEl.textContent = cssText;
+    } else {
+      if (styleEl.textContent !== cssText) {
+        styleEl.textContent = cssText;
+      }
+      // 始终保持在 <head> 最末尾，防止切换美化后被新插入的样式覆盖
+      if (targetHead.lastElementChild !== styleEl) {
+        targetHead.appendChild(styleEl);
+      }
     }
   }
 
@@ -567,14 +578,24 @@
         if (!/\.mes\b|\.mes_block\b|\.mes_text\b|\.ch_name\b|\.name_text\b|\.mes_header\b/.test(s)) {
           continue;
         }
-        // 归一化提取相对 .mes 内部的核心目标
         const pseudoMatch = s.match(/(::?(?:before|after))$/i);
         const pseudo = '::' + pseudoMatch[1].replace(/^:+/, '').toLowerCase();
         const withoutPseudo = s.slice(0, pseudoMatch.index).trim();
-        const parts = withoutPseudo.split(/\s+|>|\+|~/).filter(Boolean);
-        const lastToken = parts[parts.length - 1] || '.mes';
-        const classMatch = lastToken.match(/\.[a-zA-Z0-9_-]+/);
-        const normalizedBase = classMatch ? classMatch[0] : '.mes';
+
+        // 完整保留 .mes 之后的嵌套结构（避免把 .mes_text > p:first-child 截断）
+        let normalizedBase = '';
+        const mesIdx = withoutPseudo.search(/\.mes\b/);
+        if (mesIdx >= 0) {
+          let afterMes = withoutPseudo.slice(mesIdx + 4);
+          // 剥离挂在 .mes 上的状态伪类/属性，只保留其后代路径
+          afterMes = afterMes.replace(/^(?::not\([^)]*\)|\[[^\]]*\]|\.[a-zA-Z0-9_-]+|:first-child|:last-child)+/, '').trim();
+          normalizedBase = afterMes ? afterMes : '.mes';
+        } else {
+          // 直接以 .mes_block / .mes_text 等开头的选择器，保留整段
+          const anchorIdx = withoutPseudo.search(/\.(?:mes_block|mes_text|ch_name|name_text|mes_header)\b/);
+          normalizedBase = anchorIdx >= 0 ? withoutPseudo.slice(anchorIdx).trim() : '.mes';
+        }
+
         const fullSel = `${normalizedBase}${pseudo}`;
         if (seen.has(fullSel)) continue;
         seen.add(fullSel);
@@ -582,7 +603,12 @@
         let targetEl = null;
         if (sampleMes) {
           try {
-            targetEl = normalizedBase === '.mes' ? sampleMes : sampleMes.querySelector(normalizedBase);
+            if (normalizedBase === '.mes') {
+              targetEl = sampleMes;
+            } else {
+              const queryBase = normalizedBase.replace(/^[>+~]\s*/, '');
+              targetEl = sampleMes.querySelector(queryBase);
+            }
           } catch (_) {}
         }
 
@@ -1180,7 +1206,8 @@
         triggerOpen(e);
       }
     });
-    extMenu.append(item);
+    // 置顶插入魔法棒菜单第一项，避免菜单过长时被挤到屏幕下方不可见
+    extMenu.prepend(item);
     return true;
   }
 
@@ -1291,6 +1318,10 @@
 
       if (mes.getAttribute(FLOOR_ATTR) !== nextFloorLabel) {
         mes.setAttribute(FLOOR_ATTR, nextFloorLabel);
+      }
+      const floorCssVar = JSON.stringify(nextFloorLabel);
+      if (mes.style.getPropertyValue('--cur-ai-floor') !== floorCssVar) {
+        mes.style.setProperty('--cur-ai-floor', floorCssVar, 'important');
       }
 
       const chapterTitle = extractAndHideFirstChapterTitle(doc, mes, profile);
@@ -1802,6 +1833,9 @@
       .join('');
 
     const hasHotReload = typeof win.STDynamicChapterHotReload === 'function';
+    const latestAi = getLatestAiMessage(doc);
+    const liveFloor = (latestAi && latestAi.getAttribute(FLOOR_ATTR)) || '未检测到消息';
+    const liveTitle = (latestAi && latestAi.getAttribute(TITLE_ATTR)) || '';
 
     // 若主题伴侣已联动，提供美化快切下拉框
     let themeBarHtml = `
@@ -1845,6 +1879,16 @@
                 : ''
             }
             <button type="button" class="st-dc-icon-btn" id="st-dc-close" title="关闭">${ICON_CLOSE}</button>
+          </div>
+        </div>
+
+        <div class="st-dc-section" style="padding:10px 14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;">
+            <span><span style="color:var(--dc-text-sub);">最新章节</span> <b>${escapeHtml(liveFloor)}</b></span>
+            <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span style="color:var(--dc-text-sub);">识别标题</span>
+              <b style="color:${liveTitle ? 'var(--dc-accent-text)' : 'var(--dc-text-sub)'};">${escapeHtml(liveTitle || '未匹配到')}</b>
+            </span>
           </div>
         </div>
 
