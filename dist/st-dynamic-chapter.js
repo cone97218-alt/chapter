@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.3';
+  const VERSION = '2.2.4';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -770,12 +770,20 @@
     const bar = doc.createElement('div');
     bar.id = PICKER_BAR_ID;
     bar.setAttribute('data-theme', uiTheme);
+    bar.setAttribute('data-pos', 'bottom');
     const roleName = slotRole === 'floor' ? '章节号' : '大标题';
     bar.innerHTML = `
-      <span>点击聊天区目标位置设为<b>${roleName}</b>，按 Esc 取消</span>
-      <button type="button" id="st-dc-picker-cancel">取消</button>
+      <button type="button" class="st-dc-picker-dock" id="st-dc-picker-dock" title="切换顶部或底部">↕</button>
+      <span>点选<b>${roleName}</b>位置</span>
+      <button type="button" class="st-dc-picker-cancel" id="st-dc-picker-cancel">取消</button>
     `;
     (doc.body || doc.documentElement).appendChild(bar);
+
+    bar.querySelector('#st-dc-picker-dock').addEventListener('click', (e) => {
+      e.stopPropagation();
+      const nextPos = bar.getAttribute('data-pos') === 'bottom' ? 'top' : 'bottom';
+      bar.setAttribute('data-pos', nextPos);
+    });
 
     let lastHover = null;
 
@@ -1389,19 +1397,26 @@
 
       #${PICKER_BAR_ID} {
         position: fixed;
-        top: 16px;
+        bottom: calc(18px + env(safe-area-inset-bottom, 0px));
         left: 50%;
         transform: translateX(-50%);
         z-index: 100001;
         display: flex;
         align-items: center;
-        gap: 12px;
-        padding: 9px 14px 9px 18px;
+        gap: 8px;
+        max-width: calc(100vw - 24px);
+        padding: 7px 10px;
         border-radius: 999px;
-        font-size: 13px;
+        font-size: 12px;
+        white-space: nowrap;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
         backdrop-filter: blur(16px);
-        box-shadow: 0 12px 32px rgba(0, 0, 0, 0.25);
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+        transition: top 0.18s ease, bottom 0.18s ease;
+      }
+      #${PICKER_BAR_ID}[data-pos="top"] {
+        top: calc(14px + env(safe-area-inset-top, 0px));
+        bottom: auto;
       }
       #${PICKER_BAR_ID}[data-theme="dark"] {
         background: rgba(20, 21, 26, 0.92);
@@ -1413,8 +1428,24 @@
         color: #0f172a;
         border: 1px solid rgba(15, 23, 42, 0.12);
       }
-      #${PICKER_BAR_ID} button {
-        padding: 4px 12px;
+      #${PICKER_BAR_ID} .st-dc-picker-dock {
+        width: 24px;
+        height: 24px;
+        padding: 0;
+        border-radius: 50%;
+        border: 1px solid currentColor;
+        border-color: rgba(148, 163, 184, 0.35);
+        background: transparent;
+        color: inherit;
+        font-size: 12px;
+        line-height: 1;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+      }
+      #${PICKER_BAR_ID} .st-dc-picker-cancel {
+        padding: 4px 11px;
         border-radius: 999px;
         border: none;
         background: #4f46e5;
