@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.5';
+  const VERSION = '2.2.6';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -493,14 +493,8 @@
       styleEl.id = STYLE_ID;
       styleEl.textContent = cssText;
       targetHead.appendChild(styleEl);
-    } else {
-      if (styleEl.textContent !== cssText) {
-        styleEl.textContent = cssText;
-      }
-      // 始终保持在 <head> 最末尾，防止切换美化后被新插入的样式覆盖
-      if (targetHead.lastElementChild !== styleEl) {
-        targetHead.appendChild(styleEl);
-      }
+    } else if (styleEl.textContent !== cssText) {
+      styleEl.textContent = cssText;
     }
   }
 
@@ -1143,16 +1137,30 @@
   // 7. DOM 替换与兜底标题栏
   // =========================================================================
 
+  const PROTECTED_CONTAINER_SELECTORS = new Set([
+    '.mes',
+    '.mes_block',
+    '.mes_text',
+    '.mes_header',
+    '.ch_name',
+    '.mes_buttons',
+    '.mesAvatarWrapper',
+  ]);
+
   function applyDomReplacement(mesEl, parsedSelector, newText, slotKey) {
     if (!parsedSelector || parsedSelector.isPseudo) return;
+    if (PROTECTED_CONTAINER_SELECTORS.has(parsedSelector.base)) return;
+
     let targetEl = null;
     try {
-      targetEl =
-        parsedSelector.base === '.mes' ? mesEl : mesEl.querySelector(parsedSelector.base);
+      targetEl = mesEl.querySelector(parsedSelector.base);
     } catch (_) {
       return;
     }
     if (!targetEl) return;
+
+    // 铁律安全锁：绝对禁止对含子元素的容器执行 textContent 覆盖，防止清空按钮/头像/正文导致美化崩塌
+    if (targetEl.children && targetEl.children.length > 0) return;
 
     if (!targetEl.hasAttribute(REPLACED_ORIG_ATTR)) {
       targetEl.setAttribute(REPLACED_ORIG_ATTR, targetEl.textContent || '');
@@ -1164,6 +1172,30 @@
       const orig = targetEl.getAttribute(REPLACED_ORIG_ATTR);
       if (orig !== null && targetEl.textContent !== orig) targetEl.textContent = orig;
     }
+  }
+
+  function restoreAllEffectsOnPage(doc) {
+    if (!doc) return;
+    try {
+      restoreAllDomReplacements(doc);
+      const chatEl = doc.querySelector('#chat');
+      if (chatEl) {
+        chatEl.querySelectorAll('.mes').forEach((mes) => {
+          if (mes.hasAttribute(FLOOR_ATTR)) mes.removeAttribute(FLOOR_ATTR);
+          if (mes.hasAttribute(TITLE_ATTR)) mes.removeAttribute(TITLE_ATTR);
+          if (mes.hasAttribute('data-st-dc-sig')) mes.removeAttribute('data-st-dc-sig');
+          if (mes.hasAttribute('data-ai-floor-num')) mes.removeAttribute('data-ai-floor-num');
+          mes.style.removeProperty('--cur-chapter-title');
+          mes.style.removeProperty('--cur-ai-floor');
+          const mb = mes.querySelector('.mes_block');
+          if (mb && mb.hasAttribute(TITLE_ATTR)) mb.removeAttribute(TITLE_ATTR);
+          const mt = mes.querySelector('.mes_text');
+          if (mt) restoreHiddenTitleInText(mt);
+          const fh = mes.querySelector(`.${FALLBACK_HEADER_CLASS}`);
+          if (fh) fh.remove();
+        });
+      }
+    } catch (_) {}
   }
 
   function restoreAllDomReplacements(doc) {
@@ -1272,20 +1304,7 @@
 
     // 若当前美化关闭了启用，彻底无损还原所有章节号、标题、DOM 替换与正文隐藏片段
     if (profile.enabled === false) {
-      restoreAllDomReplacements(doc);
-      chatEl.querySelectorAll('.mes').forEach((mes) => {
-        if (mes.hasAttribute(FLOOR_ATTR)) mes.removeAttribute(FLOOR_ATTR);
-        if (mes.hasAttribute(TITLE_ATTR)) mes.removeAttribute(TITLE_ATTR);
-        if (mes.hasAttribute('data-st-dc-sig')) mes.removeAttribute('data-st-dc-sig');
-        mes.style.removeProperty('--cur-chapter-title');
-        mes.style.removeProperty('--cur-ai-floor');
-        const mb = mes.querySelector('.mes_block');
-        if (mb && mb.hasAttribute(TITLE_ATTR)) mb.removeAttribute(TITLE_ATTR);
-        const mt = mes.querySelector('.mes_text');
-        if (mt) restoreHiddenTitleInText(mt);
-        const fh = mes.querySelector(`.${FALLBACK_HEADER_CLASS}`);
-        if (fh) fh.remove();
-      });
+      restoreAllEffectsOnPage(doc);
       return true;
     }
 
@@ -2254,15 +2273,15 @@
     });
 
     $('st-dc-reset-btn').addEventListener('click', () => {
-      restoreAllDomReplacements(doc);
+      restoreAllEffectsOnPage(doc);
       updateActiveProfile(win, currentStore, themeName, createDefaultProfile());
-      updateAllMessages(doc);
+      runSafeUpdate(doc);
       overlay.remove();
     });
 
     $('st-dc-save-btn').addEventListener('click', () => {
       currentStore.perThemeProfile = $('st-dc-per-theme').checked;
-      restoreAllDomReplacements(doc);
+      restoreAllEffectsOnPage(doc);
       updateActiveProfile(win, currentStore, themeName, {
         enabled: $('st-dc-profile-enabled').checked,
         displayMode: selectedDisplayMode,
@@ -2279,7 +2298,7 @@
         customHideMode: $('st-dc-custom-hide').value,
       });
       clearHighlight(doc);
-      updateAllMessages(doc);
+      runSafeUpdate(doc);
       overlay.remove();
     });
   }
@@ -2300,9 +2319,9 @@
   let observer = null;
   let menuObserver = null;
   let observedChat = null;
-  let scheduled = false;
-  let fastPollTimer = null;
-  let slowPollTimer = null;
+  let updateTimer = null;
+  let bootPollTimer = null;
+  let isUpdating = false;
   let isDestroyed = false;
 
   function ensureMenuWithObserver(doc) {
@@ -2323,23 +2342,34 @@
     menuObserver.observe(doc.body, { childList: true, subtree: true });
   }
 
-  function scheduleUpdate() {
-    if (scheduled || isDestroyed) return;
-    scheduled = true;
-    const raf = window.requestAnimationFrame || ((fn) => setTimeout(fn, 16));
-    raf(() => {
-      scheduled = false;
-      if (isDestroyed) return;
-      const doc = resolveTargetDocument();
+  function runSafeUpdate(doc) {
+    if (isDestroyed || isUpdating) return;
+    isUpdating = true;
+    try {
+      if (observer) observer.disconnect();
       updateAllMessages(doc);
-      attachObserver(doc);
-    });
+      attachObserver(doc, true);
+    } finally {
+      isUpdating = false;
+    }
   }
 
-  function attachObserver(doc) {
+  function scheduleUpdate(delayMs = 120) {
+    if (isDestroyed || isUpdating) return;
+    if (updateTimer) clearTimeout(updateTimer);
+    updateTimer = setTimeout(() => {
+      updateTimer = null;
+      if (isDestroyed) return;
+      const doc = resolveTargetDocument();
+      runSafeUpdate(doc);
+    }, delayMs);
+  }
+
+  function attachObserver(doc, forceReattach = false) {
     if (isDestroyed) return;
     const chatEl = doc.querySelector('#chat');
-    if (!chatEl || chatEl === observedChat) return;
+    if (!chatEl) return;
+    if (!forceReattach && chatEl === observedChat && observer) return;
 
     if (observer) {
       observer.disconnect();
@@ -2348,6 +2378,7 @@
 
     observedChat = chatEl;
     observer = new MutationObserver((mutations) => {
+      if (isUpdating || isDestroyed) return;
       for (const m of mutations) {
         if (
           m.target &&
@@ -2359,7 +2390,7 @@
           continue;
         }
         if (m.type === 'childList' || m.type === 'characterData') {
-          scheduleUpdate();
+          scheduleUpdate(150);
           break;
         }
       }
@@ -2416,7 +2447,8 @@
     doc.addEventListener('themeManager:themeChanged', handleThemeManagerEvent);
   }
 
-  targetDoc[CLEANUP_KEY] = () => {
+  function performFullCleanup() {
+    if (isDestroyed) return;
     isDestroyed = true;
     if (typeof activePickerCleanup === 'function') {
       try {
@@ -2432,20 +2464,22 @@
       menuObserver = null;
     }
     observedChat = null;
-    if (fastPollTimer) {
-      clearInterval(fastPollTimer);
-      fastPollTimer = null;
+    if (updateTimer) {
+      clearTimeout(updateTimer);
+      updateTimer = null;
     }
-    if (slowPollTimer) {
-      clearInterval(slowPollTimer);
-      slowPollTimer = null;
+    if (bootPollTimer) {
+      clearInterval(bootPollTimer);
+      bootPollTimer = null;
     }
     try {
+      window.removeEventListener('unload', performFullCleanup);
+      window.removeEventListener('pagehide', performFullCleanup);
       targetDoc.removeEventListener('click', handleInteractionClick, true);
       targetDoc.removeEventListener('keydown', handleHotkey, true);
       targetDoc.removeEventListener('themeManager:ready', handleThemeManagerEvent);
       targetDoc.removeEventListener('themeManager:themeChanged', handleThemeManagerEvent);
-      restoreAllDomReplacements(targetDoc);
+      restoreAllEffectsOnPage(targetDoc);
       clearHighlight(targetDoc);
       [EXT_MENU_ITEM_ID, PANEL_ID, PICKER_BAR_ID, STYLE_ID, UI_STYLE_ID].forEach(
         (id) => {
@@ -2453,21 +2487,27 @@
           if (el) el.remove();
         }
       );
+      if (targetDoc[CLEANUP_KEY] === performFullCleanup) {
+        delete targetDoc[CLEANUP_KEY];
+      }
     } catch (_) {}
-  };
+  }
+
+  targetDoc[CLEANUP_KEY] = performFullCleanup;
+  // 酒馆助手禁用/卸载脚本会销毁沙箱 iframe，监听 unload/pagehide 确保自动彻底清场
+  window.addEventListener('unload', performFullCleanup);
+  window.addEventListener('pagehide', performFullCleanup);
 
   targetWin.STDynamicChapter = {
     version: VERSION,
     namespace: SCRIPT_NS,
     openPanel: () => openConfigPanel(resolveTargetDocument()),
-    refresh: () => updateAllMessages(resolveTargetDocument()),
+    refresh: () => runSafeUpdate(resolveTargetDocument()),
     scan: () => {
       const d = resolveTargetDocument();
       return scanCurrentThemeSlots(d, resolveTargetWindow(d));
     },
-    destroy: () => {
-      if (typeof targetDoc[CLEANUP_KEY] === 'function') targetDoc[CLEANUP_KEY]();
-    },
+    destroy: performFullCleanup,
   };
 
   function boot() {
@@ -2475,34 +2515,28 @@
     const doc = resolveTargetDocument();
     bindInteractions(doc);
     ensureMenuWithObserver(doc);
-    updateAllMessages(doc);
-    attachObserver(doc);
+    runSafeUpdate(doc);
 
-    let ticks = 0;
-    fastPollTimer = setInterval(() => {
+    // 仅在尚未找到 #chat 时短暂轮询等待就绪，就绪后立刻停止，彻底杜绝高频轮询卡顿
+    let attempts = 0;
+    bootPollTimer = setInterval(() => {
       if (isDestroyed) {
-        clearInterval(fastPollTimer);
+        clearInterval(bootPollTimer);
+        bootPollTimer = null;
         return;
       }
-      ticks += 1;
+      attempts += 1;
       const currentDoc = resolveTargetDocument();
       bindInteractions(currentDoc);
       ensureMenuWithObserver(currentDoc);
-      updateAllMessages(currentDoc);
-      attachObserver(currentDoc);
-
-      if (ticks > 120) {
-        clearInterval(fastPollTimer);
-        fastPollTimer = null;
-        slowPollTimer = setInterval(() => {
-          if (isDestroyed) {
-            clearInterval(slowPollTimer);
-            return;
-          }
-          const d = resolveTargetDocument();
-          updateAllMessages(d);
-          attachObserver(d);
-        }, 2000);
+      const ready = Boolean(currentDoc.querySelector('#chat'));
+      if (ready) {
+        runSafeUpdate(currentDoc);
+        clearInterval(bootPollTimer);
+        bootPollTimer = null;
+      } else if (attempts >= 40) {
+        clearInterval(bootPollTimer);
+        bootPollTimer = null;
       }
     }, 500);
   }
