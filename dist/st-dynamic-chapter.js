@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.6';
+  const VERSION = '2.2.7';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -760,6 +760,30 @@
 
   let activePickerCleanup = null;
 
+  function isPureSymbolText(str) {
+    const s = String(str || '').trim();
+    if (!s) return true;
+    // 长度为 1 且不是中文/字母/数字，多半是侧边装饰符号（如 ❖ • ▎ ✦）
+    return s.length <= 2 && !/[\u4e00-\u9fa5a-zA-Z0-9]/.test(s);
+  }
+
+  function findNearestMessageByPoint(doc, clientY) {
+    const messages = Array.from(doc.querySelectorAll('#chat .mes'));
+    let best = null;
+    let bestDist = Infinity;
+    for (const m of messages) {
+      const rect = m.getBoundingClientRect();
+      if (rect.height === 0) continue;
+      const dist =
+        clientY < rect.top ? rect.top - clientY : clientY > rect.bottom ? clientY - rect.bottom : 0;
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = m;
+      }
+    }
+    return bestDist <= 80 ? best : null;
+  }
+
   function startVisualPicker(doc, win, slotRole, onPicked) {
     if (typeof activePickerCleanup === 'function') {
       activePickerCleanup();
@@ -774,11 +798,17 @@
     bar.setAttribute('data-pos', 'bottom');
     const roleName = slotRole === 'floor' ? '章节号' : '大标题';
     bar.innerHTML = `
-      <button type="button" class="st-dc-picker-dock" id="st-dc-picker-dock" title="切换顶部或底部">↕</button>
-      <span>点选<b>${roleName}</b>位置</span>
-      <button type="button" class="st-dc-picker-cancel" id="st-dc-picker-cancel">取消</button>
+      <div class="st-dc-picker-top">
+        <button type="button" class="st-dc-picker-dock" id="st-dc-picker-dock" title="切换顶部或底部">↕</button>
+        <span id="st-dc-picker-status">点选<b>${roleName}</b>位置</span>
+        <button type="button" class="st-dc-picker-cancel" id="st-dc-picker-cancel">取消</button>
+      </div>
+      <div class="st-dc-picker-choices" id="st-dc-picker-choices" style="display:none;"></div>
     `;
     (doc.body || doc.documentElement).appendChild(bar);
+
+    const statusEl = bar.querySelector('#st-dc-picker-status');
+    const choicesEl = bar.querySelector('#st-dc-picker-choices');
 
     bar.querySelector('#st-dc-picker-dock').addEventListener('click', (e) => {
       e.stopPropagation();
@@ -789,7 +819,8 @@
     let lastHover = null;
 
     const cleanup = (reopenPanel) => {
-      doc.removeEventListener('mouseover', onMouseOver, true);
+      doc.removeEventListener('pointerover', onPointerOver, true);
+      doc.removeEventListener('pointerdown', onPointerDown, true);
       doc.removeEventListener('click', onClick, true);
       doc.removeEventListener('keydown', onKeyDown, true);
       if (lastHover) lastHover.classList.remove(HIGHLIGHT_CLASS);
@@ -801,72 +832,141 @@
       }
     };
 
-    const onMouseOver = (e) => {
+    const highlightTarget = (el) => {
+      if (lastHover && lastHover !== el) lastHover.classList.remove(HIGHLIGHT_CLASS);
+      lastHover = el;
+      if (lastHover && lastHover.classList) lastHover.classList.add(HIGHLIGHT_CLASS);
+    };
+
+    const onPointerOver = (e) => {
+      if (e.pointerType === 'touch') return;
       if (e.target.closest(`#${PICKER_BAR_ID}`)) return;
       const mes = e.target.closest('#chat .mes');
       if (!mes) return;
-      if (lastHover && lastHover !== e.target) lastHover.classList.remove(HIGHLIGHT_CLASS);
-      lastHover = e.target;
-      lastHover.classList.add(HIGHLIGHT_CLASS);
+      highlightTarget(e.target);
+    };
+
+    const onPointerDown = (e) => {
+      if (e.target.closest(`#${PICKER_BAR_ID}`)) return;
+      const mes = e.target.closest('#chat .mes') || findNearestMessageByPoint(doc, e.clientY);
+      if (!mes) return;
+      highlightTarget(e.target.closest('#chat .mes') ? e.target : mes);
+    };
+
+    const collectCandidatesAtTarget = (mes, clickedEl) => {
+      const getStyle = (win && win.getComputedStyle) || window.getComputedStyle;
+      const list = [];
+      const seen = new Set();
+
+      const addItem = (selector, preview, el) => {
+        if (!selector || seen.has(selector)) return;
+        seen.add(selector);
+        const symbolOnly = isPureSymbolText(preview);
+        list.push({
+          selector,
+          label: describeSelectorInPlainChinese(selector),
+          preview: String(preview || '').slice(0, 18),
+          symbolOnly,
+          el,
+        });
+      };
+
+      // 1. 被点元素本身如果是安全叶子文本节点（如角色名、时间戳）
+      if (clickedEl && mes.contains(clickedEl)) {
+        const directSel = buildRelativeSelector(mes, clickedEl);
+        const txt = (clickedEl.getAttribute(REPLACED_ORIG_ATTR) || clickedEl.textContent || '').trim();
+        const isSafeLeaf =
+          !PROTECTED_CONTAINER_SELECTORS.has(directSel) &&
+          clickedEl.children.length === 0 &&
+          txt.length > 0 &&
+          txt.length <= 40 &&
+          !clickedEl.closest('.mes_text');
+        if (isSafeLeaf) {
+          addItem(directSel, txt, clickedEl);
+        }
+      }
+
+      // 2. 从点击元素向上查到 .mes 的所有带文字伪元素
+      let cursor = clickedEl && mes.contains(clickedEl) ? clickedEl : mes;
+      while (cursor && mes.contains(cursor)) {
+        const baseSel = buildRelativeSelector(mes, cursor);
+        for (const pseudo of ['::before', '::after']) {
+          try {
+            const txt = cleanCssContent(getStyle(cursor, pseudo).content);
+            if (txt) addItem(`${baseSel}${pseudo}`, txt, cursor);
+          } catch (_) {}
+        }
+        if (cursor === mes) break;
+        cursor = cursor.parentElement;
+      }
+
+      // 3. 若点击穿透到了空白处导致无候选，自动扫描该条消息常见区域
+      if (list.length === 0) {
+        const fallbackNodes = mes.querySelectorAll('.mes_block, .mes_text, .name_text, .timestamp');
+        fallbackNodes.forEach((node) => {
+          const baseSel = buildRelativeSelector(mes, node);
+          if ((baseSel === '.name_text' || baseSel === '.timestamp') && node.children.length === 0) {
+            const t = (node.getAttribute(REPLACED_ORIG_ATTR) || node.textContent || '').trim();
+            if (t) addItem(baseSel, t, node);
+          }
+          for (const pseudo of ['::before', '::after']) {
+            try {
+              const txt = cleanCssContent(getStyle(node, pseudo).content);
+              if (txt) addItem(`${baseSel}${pseudo}`, txt, node);
+            } catch (_) {}
+          }
+        });
+      }
+
+      // 把纯装饰符号排到后面，优先展示真正带文字的标题/角色名
+      list.sort((a, b) => Number(a.symbolOnly) - Number(b.symbolOnly));
+      return list;
     };
 
     const onClick = (e) => {
       if (e.target.closest(`#${PICKER_BAR_ID}`)) return;
-      const mes = e.target.closest('#chat .mes');
+      const directMes = e.target.closest('#chat .mes');
+      const mes = directMes || findNearestMessageByPoint(doc, e.clientY);
       if (!mes) return;
+
       e.preventDefault();
       e.stopPropagation();
 
-      const clickedEl = e.target;
-      const getStyle = (win && win.getComputedStyle) || window.getComputedStyle;
-      let chosenSelector = '';
+      const clickedEl = directMes ? e.target : mes;
+      highlightTarget(clickedEl);
 
-      // 1. 若直接点中角色名、时间戳或叶子短文本节点（且自身无文字伪元素），优先精准绑定它本身
-      const directSel = buildRelativeSelector(mes, clickedEl);
-      const isDirectTextTarget =
-        directSel === '.name_text' ||
-        directSel === '.timestamp' ||
-        (clickedEl.children.length === 0 &&
-          (clickedEl.textContent || '').trim().length > 0 &&
-          (clickedEl.textContent || '').trim().length <= 40 &&
-          !clickedEl.closest('.mes_text'));
-
-      const selfPseudos = [];
-      for (const pseudo of ['::before', '::after']) {
-        try {
-          const txt = cleanCssContent(getStyle(clickedEl, pseudo).content);
-          if (txt) selfPseudos.push(`${directSel}${pseudo}`);
-        } catch (_) {}
+      const candidates = collectCandidatesAtTarget(mes, clickedEl);
+      if (candidates.length === 0) {
+        statusEl.innerHTML = `该处无可用文字，请换个位置点`;
+        choicesEl.style.display = 'none';
+        return;
       }
 
-      if (selfPseudos.length > 0) {
-        chosenSelector = selfPseudos[0];
-      } else if (isDirectTextTarget) {
-        chosenSelector = directSel;
-      } else {
-        // 2. 否则向上查找最近的带文字伪元素容器
-        let cursor = clickedEl.parentElement;
-        while (cursor && mes.contains(cursor)) {
-          const baseSel = buildRelativeSelector(mes, cursor);
-          for (const pseudo of ['::before', '::after']) {
-            try {
-              const txt = cleanCssContent(getStyle(cursor, pseudo).content);
-              if (txt) {
-                chosenSelector = `${baseSel}${pseudo}`;
-                break;
-              }
-            } catch (_) {}
+      // 展示候选确认胶囊，让用户看清原文字再点选，彻底防止误删侧边符号
+      statusEl.innerHTML = `选择要设为<b>${roleName}</b>的项`;
+      choicesEl.style.display = 'flex';
+      choicesEl.innerHTML = candidates
+        .slice(0, 5)
+        .map(
+          (c, i) => `
+          <button type="button" class="st-dc-choice-chip" data-cidx="${i}">
+            <span>${escapeHtml(c.symbolOnly ? '装饰符号' : c.label)}</span>
+            <em>${escapeHtml(c.preview)}</em>
+          </button>
+        `
+        )
+        .join('');
+
+      choicesEl.querySelectorAll('.st-dc-choice-chip').forEach((btn) => {
+        btn.addEventListener('click', (ev) => {
+          ev.stopPropagation();
+          const picked = candidates[Number(btn.getAttribute('data-cidx'))];
+          cleanup(true);
+          if (picked && typeof onPicked === 'function') {
+            onPicked(picked.selector);
           }
-          if (chosenSelector || cursor === mes) break;
-          cursor = cursor.parentElement;
-        }
-        if (!chosenSelector) chosenSelector = directSel;
-      }
-
-      cleanup(true);
-      if (chosenSelector && typeof onPicked === 'function') {
-        onPicked(chosenSelector);
-      }
+        });
+      });
     };
 
     const onKeyDown = (e) => {
@@ -877,7 +977,8 @@
     };
 
     bar.querySelector('#st-dc-picker-cancel').addEventListener('click', () => cleanup(true));
-    doc.addEventListener('mouseover', onMouseOver, true);
+    doc.addEventListener('pointerover', onPointerOver, true);
+    doc.addEventListener('pointerdown', onPointerDown, true);
     doc.addEventListener('click', onClick, true);
     doc.addEventListener('keydown', onKeyDown, true);
     activePickerCleanup = () => cleanup(false);
@@ -1447,17 +1548,50 @@
         transform: translateX(-50%);
         z-index: 100001;
         display: flex;
+        flex-direction: column;
         align-items: center;
         gap: 8px;
         max-width: calc(100vw - 24px);
-        padding: 7px 10px;
-        border-radius: 999px;
+        padding: 8px 12px;
+        border-radius: 18px;
         font-size: 12px;
-        white-space: nowrap;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
         backdrop-filter: blur(16px);
         box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
         transition: top 0.18s ease, bottom 0.18s ease;
+      }
+      #${PICKER_BAR_ID} .st-dc-picker-top {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        white-space: nowrap;
+      }
+      #${PICKER_BAR_ID} .st-dc-picker-choices {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 6px;
+        max-width: 100%;
+      }
+      #${PICKER_BAR_ID} .st-dc-choice-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 5px 10px;
+        border-radius: 999px;
+        border: 1px solid rgba(99, 102, 241, 0.4);
+        background: rgba(99, 102, 241, 0.14);
+        color: inherit;
+        font-size: 11px;
+        cursor: pointer;
+      }
+      #${PICKER_BAR_ID} .st-dc-choice-chip em {
+        font-style: normal;
+        opacity: 0.78;
+        max-width: 96px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
       }
       #${PICKER_BAR_ID}[data-pos="top"] {
         top: calc(14px + env(safe-area-inset-top, 0px));
