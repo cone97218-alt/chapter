@@ -11,12 +11,11 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.0';
+  const VERSION = '2.2.1';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
   const EXT_MENU_ITEM_ID = 'st-dc-ext-menu-item';
-  const THEME_BTN_ID = 'st-dc-theme-inline-btn';
   const PANEL_ID = 'st-dc-panel-overlay';
   const PICKER_BAR_ID = 'st-dc-picker-bar';
   const HIGHLIGHT_CLASS = 'st-dc-highlight-pulse';
@@ -1152,41 +1151,37 @@
   }
 
   // =========================================================================
-  // 8. 原生菜单入口注入（无常驻悬浮球）
+  // 8. 魔法棒菜单入口注入（无常驻悬浮球、无主题栏按钮）
   // =========================================================================
 
   function ensureNativeEntryPoints(doc) {
     ensureUiStyle(doc);
 
     const extMenu = doc.getElementById('extensionsMenu');
-    if (extMenu && !doc.getElementById(EXT_MENU_ITEM_ID)) {
-      const item = doc.createElement('div');
-      item.id = EXT_MENU_ITEM_ID;
-      item.className = 'list-group-item flex-container flexGap5 interactable';
-      item.tabIndex = 0;
-      item.innerHTML = `
-        <i class="fa-solid fa-book-open"></i>
-        <span>动态章节</span>
-      `;
-      item.addEventListener('click', (e) => {
-        e.stopPropagation();
-        extMenu.style.display = 'none';
-        openConfigPanel(doc);
-      });
-      extMenu.appendChild(item);
-    }
+    if (!extMenu) return false;
+    if (doc.getElementById(EXT_MENU_ITEM_ID)) return true;
 
-    const themeSelect = doc.getElementById('themes');
-    if (themeSelect && themeSelect.parentElement && !doc.getElementById(THEME_BTN_ID)) {
-      const btn = doc.createElement('button');
-      btn.id = THEME_BTN_ID;
-      btn.type = 'button';
-      btn.className = 'menu_button';
-      btn.style.cssText = 'margin-top:6px;width:auto;padding:4px 10px;font-size:12px;';
-      btn.textContent = '动态章节设置';
-      btn.addEventListener('click', () => openConfigPanel(doc));
-      themeSelect.parentElement.appendChild(btn);
-    }
+    const item = doc.createElement('div');
+    item.id = EXT_MENU_ITEM_ID;
+    item.className = 'list-group-item flex-container flexGap5 interactable';
+    item.tabIndex = 0;
+    item.innerHTML = `<div class="fa-solid fa-book-open extensionsMenuExtensionButton"></div><span>动态章节</span>`;
+    const triggerOpen = (e) => {
+      if (e) e.stopPropagation();
+      try {
+        extMenu.style.display = 'none';
+      } catch (_) {}
+      openConfigPanel(doc);
+    };
+    item.addEventListener('click', triggerOpen);
+    item.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        triggerOpen(e);
+      }
+    });
+    extMenu.append(item);
+    return true;
   }
 
   // =========================================================================
@@ -2166,11 +2161,30 @@
   }
 
   let observer = null;
+  let menuObserver = null;
   let observedChat = null;
   let scheduled = false;
   let fastPollTimer = null;
   let slowPollTimer = null;
   let isDestroyed = false;
+
+  function ensureMenuWithObserver(doc) {
+    if (isDestroyed || !doc) return;
+    if (ensureNativeEntryPoints(doc)) return;
+    if (menuObserver || !doc.body) return;
+    menuObserver = new MutationObserver(() => {
+      if (isDestroyed) {
+        menuObserver.disconnect();
+        menuObserver = null;
+        return;
+      }
+      if (ensureNativeEntryPoints(doc)) {
+        menuObserver.disconnect();
+        menuObserver = null;
+      }
+    });
+    menuObserver.observe(doc.body, { childList: true, subtree: true });
+  }
 
   function scheduleUpdate() {
     if (scheduled || isDestroyed) return;
@@ -2224,6 +2238,10 @@
   function handleInteractionClick(e) {
     const target = e.target;
     if (!target || !target.closest) return;
+    if (target.closest('#extensionsMenuButton')) {
+      ensureNativeEntryPoints(resolveTargetDocument());
+      setTimeout(() => ensureNativeEntryPoints(resolveTargetDocument()), 50);
+    }
     if (
       target.closest(
         '.swipe_left, .swipe_right, .mes_delete, #show_more_messages, .mes_buttons, .mes_edit_done, .mes_edit_cancel, #themes'
@@ -2272,6 +2290,10 @@
       observer.disconnect();
       observer = null;
     }
+    if (menuObserver) {
+      menuObserver.disconnect();
+      menuObserver = null;
+    }
     observedChat = null;
     if (fastPollTimer) {
       clearInterval(fastPollTimer);
@@ -2288,7 +2310,7 @@
       targetDoc.removeEventListener('themeManager:themeChanged', handleThemeManagerEvent);
       restoreAllDomReplacements(targetDoc);
       clearHighlight(targetDoc);
-      [EXT_MENU_ITEM_ID, THEME_BTN_ID, PANEL_ID, PICKER_BAR_ID, STYLE_ID, UI_STYLE_ID].forEach(
+      [EXT_MENU_ITEM_ID, PANEL_ID, PICKER_BAR_ID, STYLE_ID, UI_STYLE_ID].forEach(
         (id) => {
           const el = targetDoc.getElementById(id);
           if (el) el.remove();
@@ -2315,6 +2337,7 @@
     if (isDestroyed) return;
     const doc = resolveTargetDocument();
     bindInteractions(doc);
+    ensureMenuWithObserver(doc);
     updateAllMessages(doc);
     attachObserver(doc);
 
@@ -2327,6 +2350,7 @@
       ticks += 1;
       const currentDoc = resolveTargetDocument();
       bindInteractions(currentDoc);
+      ensureMenuWithObserver(currentDoc);
       updateAllMessages(currentDoc);
       attachObserver(currentDoc);
 
