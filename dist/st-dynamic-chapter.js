@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '2.2.10';
+  const VERSION = '2.2.11';
   const SCRIPT_NS = 'st-dynamic-chapter';
   const STYLE_ID = 'st-dynamic-ai-chapter-style';
   const UI_STYLE_ID = 'st-dynamic-ai-chapter-ui-style';
@@ -1148,7 +1148,19 @@
     }
   }
 
-  function extractAndHideFirstChapterTitle(doc, mesEl, profile) {
+  function isStreamingNow(doc) {
+    try {
+      const stopBtn = doc.getElementById('mes_stop');
+      if (stopBtn && stopBtn.offsetParent !== null) {
+        const cs = (doc.defaultView || window).getComputedStyle(stopBtn);
+        if (cs && cs.display !== 'none' && cs.visibility !== 'hidden') return true;
+      }
+      if (doc.body && doc.body.classList.contains('is_streaming')) return true;
+    } catch (_) {}
+    return false;
+  }
+
+  function extractAndHideFirstChapterTitle(doc, mesEl, profile, isStreamingTarget = false) {
     const mesBlock = mesEl.querySelector('.mes_block');
     const mesText = mesEl.querySelector('.mes_text');
     if (!mesBlock || !mesText) return '';
@@ -1171,6 +1183,10 @@
     };
 
     const clearChapterTitle = () => {
+      // 流式输出期间若已锁定标题，绝不中途清空，彻底避免标题闪烁跳动
+      if (isStreamingTarget) {
+        return mesEl.getAttribute(TITLE_ATTR) || '';
+      }
       if (mesEl.hasAttribute(TITLE_ATTR)) mesEl.removeAttribute(TITLE_ATTR);
       if (mesBlock.hasAttribute(TITLE_ATTR)) mesBlock.removeAttribute(TITLE_ATTR);
       if (mesEl.style.getPropertyValue('--cur-chapter-title')) {
@@ -1234,7 +1250,8 @@
       const plan = computeMatchPlan(match);
       if (!plan) continue;
 
-      if (plan.hideStart >= 0 && plan.hideEnd > plan.hideStart) {
+      // 流式输出期间不改写 .mes_text DOM（防止和酒馆逐字重绘打架导致频闪），等生成结束后再一次性隐藏
+      if (!isStreamingTarget && plan.hideStart >= 0 && plan.hideEnd > plan.hideStart) {
         hideRangeAcrossTextNodes(
           doc,
           [{ node, start: 0, end: text.length }],
@@ -1269,7 +1286,7 @@
       const plan = computeMatchPlan(match);
       if (!plan) continue;
 
-      if (plan.hideStart >= 0 && plan.hideEnd > plan.hideStart) {
+      if (!isStreamingTarget && plan.hideStart >= 0 && plan.hideEnd > plan.hideStart) {
         hideRangeAcrossTextNodes(doc, segments, plan.hideStart, plan.hideEnd);
       }
       return applyChapterTitle(plan.chapterTitle);
@@ -1500,9 +1517,11 @@
     const titleParsed = parseTargetSelector(profile.titleTarget);
     const useReplace = profile.displayMode === 'replace' || profile.displayMode === 'both';
 
+    const streamingActive = isStreamingNow(doc);
     let domRunningIndex = fallbackOffset;
 
-    messages.forEach((mes) => {
+    messages.forEach((mes, idx) => {
+      const isStreamingTarget = streamingActive && idx === messages.length - 1;
       const mesId = getMessageAbsoluteId(mes);
 
       if (isSystemMessage(mes)) {
@@ -1547,7 +1566,7 @@
         mes.style.setProperty('--cur-ai-floor', floorCssVar, 'important');
       }
 
-      const chapterTitle = extractAndHideFirstChapterTitle(doc, mes, profile);
+      const chapterTitle = extractAndHideFirstChapterTitle(doc, mes, profile, isStreamingTarget);
 
       if (useReplace) {
         if (aiFloorParsed && !aiFloorParsed.isPseudo) {
@@ -2496,6 +2515,7 @@
 
   let observer = null;
   let menuObserver = null;
+  let streamEndTimer = null;
   let observedChat = null;
   let updateTimer = null;
   let bootPollTimer = null;
@@ -2526,6 +2546,14 @@
     try {
       if (observer) observer.disconnect();
       updateAllMessages(doc);
+      if (isStreamingNow(doc)) {
+        // 流式输出期间安排一次结束后收尾检查，确保生成停止后立刻完成最终正文隐藏
+        if (streamEndTimer) clearTimeout(streamEndTimer);
+        streamEndTimer = setTimeout(() => {
+          streamEndTimer = null;
+          if (!isDestroyed) scheduleUpdate(120);
+        }, 650);
+      }
       attachObserver(doc, true);
     } finally {
       isUpdating = false;
@@ -2645,6 +2673,10 @@
     if (updateTimer) {
       clearTimeout(updateTimer);
       updateTimer = null;
+    }
+    if (streamEndTimer) {
+      clearTimeout(streamEndTimer);
+      streamEndTimer = null;
     }
     if (bootPollTimer) {
       clearInterval(bootPollTimer);
